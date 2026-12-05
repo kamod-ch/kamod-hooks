@@ -5,10 +5,6 @@ on:
     branches:
       - main
 
-concurrency:
-  group: release-${{ github.ref }}
-  cancel-in-progress: false
-
 jobs:
   release:
     runs-on: ubuntu-latest
@@ -16,26 +12,22 @@ jobs:
       contents: write
       pull-requests: write
       id-token: write
-
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@v4
         with:
           token: ${{ secrets.BOT_TOKEN }}
           fetch-depth: 0
 
       - name: Setup pnpm
-        uses: pnpm/action-setup@v6
+        uses: pnpm/action-setup@v4
 
       - name: Setup Node.js
-        uses: actions/setup-node@v7
+        uses: actions/setup-node@v4
         with:
-          node-version: "22"
-          cache: pnpm
+          node-version: '24'
           registry-url: https://registry.npmjs.org
-
-      - name: Install npm for trusted publishing
-        run: npm install -g npm@11
+          cache: pnpm
 
       - name: Install dependencies and build
         run: |
@@ -44,20 +36,85 @@ jobs:
 
       - name: Create release PR or publish to npm
         id: changesets
-        uses: changesets/action@v2
+        uses: changesets/action@v1
         with:
-          github-token: ${{ secrets.BOT_TOKEN }}
-          version-script: pnpm changeset version
-          publish-script: pnpm changeset publish
-          commit-message: "chore(release): version packages"
-          pr-title: "chore(release): version packages"
+          version: pnpm changeset version
+          publish: pnpm changeset publish
+          commit: 'chore(release): version packages'
+          title: 'chore(release): version packages'
         env:
-          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          GITHUB_TOKEN: ${{ secrets.BOT_TOKEN }}
           NPM_CONFIG_PROVENANCE: true
 
       - name: Auto-merge version PR
-        if: steps.changesets.outputs.pr-number != ''
+        if: steps.changesets.outputs.pullRequestNumber != ''
         env:
           GH_TOKEN: ${{ secrets.BOT_TOKEN }}
-        run: gh pr merge "${{ steps.changesets.outputs.pr-number }}" --auto --squash
+        run: gh pr merge "${{ steps.changesets.outputs.pullRequestNumber }}" --auto --squash
+
+  ensure-github-release:
+    name: Ensure Git tag and GitHub Release
+    needs: release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Read package metadata
+        id: package
+        shell: bash
+        run: |
+          name=$(node -p "require('./packages/core/package.json').name")
+          version=$(node -p "require('./packages/core/package.json').version")
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Wait for npm publication
+        id: npm
+        shell: bash
+        env:
+          PACKAGE_NAME: ${{ steps.package.outputs.name }}
+          PACKAGE_VERSION: ${{ steps.package.outputs.version }}
+        run: |
+          for attempt in {1..6}; do
+            if npm view "$PACKAGE_NAME@$PACKAGE_VERSION" version >/dev/null 2>&1; then
+              echo "published=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            sleep 10
+          done
+
+          echo "published=false" >> "$GITHUB_OUTPUT"
+          echo "$PACKAGE_NAME@$PACKAGE_VERSION is not published; no tag or release needed."
+
+      - name: Create missing tag and GitHub Release
+        if: steps.npm.outputs.published == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PACKAGE_NAME: ${{ steps.package.outputs.name }}
+          PACKAGE_VERSION: ${{ steps.package.outputs.version }}
+        run: |
+          tag="v$PACKAGE_VERSION"
+
+          if ! git ls-remote --exit-code --tags origin "refs/tags/$tag" >/dev/null 2>&1; then
+            release_commit="$GITHUB_SHA"
+
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git tag -a "$tag" "$release_commit" -m "chore(release): $tag"
+            git push origin "$tag"
+          fi
+
+          if ! gh release view "$tag" >/dev/null 2>&1; then
+            gh release create "$tag" \
+              --verify-tag \
+              --title "$tag" \
+              --notes "Published to npm: https://www.npmjs.com/package/$PACKAGE_NAME/v/$PACKAGE_VERSION" \
+              --generate-notes \
+              --latest
+          fi
